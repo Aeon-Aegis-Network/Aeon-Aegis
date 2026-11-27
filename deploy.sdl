@@ -4,13 +4,13 @@ services:
   aeon-relay:
     image: ghcr.io/aeon-aegis-network/aeon-aegis:latest
     expose:
-      # WireGuard UDP Overlay Gateway
-      - port: 51820
-        as: 51820
-        proto: udp
+      # Public RPC/P2P Ingress Proxy (Masked Validator Endpoint)
+      - port: 8080
+        as: 8080
+        proto: tcp
         to:
           - global: true
-      # Noise P2P Relay Listener
+      # Noise P2P Relay & Validator Reverse-Tunnel Listener
       - port: 9090
         as: 9090
         proto: tcp
@@ -24,9 +24,10 @@ services:
           - global: true
     env:
       - NODE_ENV=production
-      - RELAY_LISTEN_HOST=10.0.0.1
+      - RELAY_LISTEN_HOST=0.0.0.0
       - RELAY_P2P_PORT=9090
       - RELAY_CONTROL_PORT=9091
+      - INGRESS_PORT=8080
       - ORIGIN_HOST=127.0.0.1
       - ORIGIN_PORT=8080
 

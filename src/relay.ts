@@ -1,9 +1,9 @@
 import net from 'node:net';
 import https from 'node:https';
-import dgram from 'node:dgram';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execSync } from 'node:child_process';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createLibp2p } from 'libp2p';
@@ -17,7 +17,7 @@ import { unwrapOnionLayer } from './security/onionRouter.js';
 
 /**
  * ============================================================================
- * Aeon Aegis - Zero-Trust P2P Relay Node with Multi-Hop Onion Routing
+ * Aeon Aegis - Zero-Trust P2P Relay Node with Multi-Hop Onion & Reverse Tunnel
  * ============================================================================
  */
 
@@ -25,13 +25,22 @@ import { unwrapOnionLayer } from './security/onionRouter.js';
 export const RELAY_LISTEN_HOST = process.env.RELAY_LISTEN_HOST || '0.0.0.0';
 export const RELAY_P2P_PORT = parseInt(process.env.RELAY_P2P_PORT || '9090', 10);
 export const RELAY_CONTROL_PORT = parseInt(process.env.RELAY_CONTROL_PORT || '9091', 10);
+export const INGRESS_PORT = parseInt(process.env.INGRESS_PORT || '8081', 10);
 export const ORIGIN_HOST = process.env.ORIGIN_HOST || '127.0.0.1';
 export const ORIGIN_PORT = parseInt(process.env.ORIGIN_PORT || '8080', 10);
-export const WG_PORT = parseInt(process.env.WG_PORT || '51820', 10);
+export const TUNNEL_AUTH_TOKEN = process.env.TUNNEL_AUTH_TOKEN || '';
+export const VALIDATOR_PEER_ALLOWLIST = new Set(
+  (process.env.VALIDATOR_PEER_ALLOWLIST || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
 
 // Protocol Definitions
 export const AEON_RELAY_PROTOCOL = '/aeon-aegis/relay/1.0.0';
 export const AEON_ONION_PROTOCOL = '/aeon-aegis/onion/1.0.0';
+export const AEON_TUNNEL_REGISTER_PROTOCOL = '/aeon-aegis/tunnel/register/1.0.0';
+export const AEON_TUNNEL_FORWARD_PROTOCOL = '/aeon-aegis/tunnel/forward/1.0.0';
 
 // X25519 Node Private & Public Keys for Sphinx Onion Decryption
 const { privateKey: nodePrivKey, publicKey: nodePubKey } = crypto.generateKeyPairSync('x25519');
@@ -135,13 +144,149 @@ class AsyncPushQueue<T> implements AsyncIterable<T> {
   }
 }
 
+export interface ValidatorSession {
+  connection: Connection;
+  peerId: string;
+  target: string;
+  registeredAt: number;
+}
+
+export const activeValidatorSessions = new Map<string, ValidatorSession>();
+let validatorRoundRobinIdx = 0;
+
+/**
+ * Selects an active, open validator reverse-tunnel session (round-robin).
+ */
+export function getActiveValidatorSession(): ValidatorSession | null {
+  for (const [id, session] of activeValidatorSessions.entries()) {
+    if (session.connection.status !== 'open') {
+      activeValidatorSessions.delete(id);
+    }
+  }
+  const sessions = Array.from(activeValidatorSessions.values());
+  if (sessions.length === 0) return null;
+  const selected = sessions[validatorRoundRobinIdx % sessions.length];
+  validatorRoundRobinIdx = (validatorRoundRobinIdx + 1) % sessions.length;
+  return selected;
+}
+
+function timingSafeTokenMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Bidirectional pipe between a libp2p Stream and a Node.js TCP Socket.
+ */
+export function pipeStreamAndSocket(
+  stream: Stream,
+  socket: net.Socket,
+  streamId: string,
+  initialPayload?: Uint8Array | null,
+  onSocketError?: (err: Error) => void
+): void {
+  const outboundQueue = new AsyncPushQueue<Uint8Array>(2048);
+  let closed = false;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    outboundQueue.end();
+    try {
+      if (!socket.destroyed) socket.destroy();
+    } catch {}
+    try {
+      (stream as any).close?.();
+    } catch {}
+  };
+
+  socket.on('connect', () => {
+    if (initialPayload && initialPayload.length > 0) {
+      metrics.totalBytesIn += initialPayload.byteLength;
+      socket.write(initialPayload, (err) => {
+        if (err) {
+          logJSON('error', 'origin_initial_write_failed', { stream_id: streamId, error: err.message });
+          cleanup();
+        }
+      });
+    }
+  });
+
+  if (typeof (stream as any).sink === 'function') {
+    (stream as any).sink(outboundQueue).catch(() => cleanup());
+  }
+
+  if (!initialPayload) {
+    (async () => {
+      try {
+        const source = (stream as any).source || stream;
+        for await (const chunk of source) {
+          const rawData =
+            chunk instanceof Uint8Array
+              ? chunk
+              : chunk && typeof chunk.subarray === 'function'
+              ? chunk.subarray()
+              : new Uint8Array(chunk);
+
+          metrics.totalBytesIn += rawData.byteLength;
+          if (!socket.destroyed) {
+            socket.write(rawData, (err) => {
+              if (err) cleanup();
+            });
+          }
+        }
+      } catch (err: any) {
+        metrics.recentErrors++;
+        logJSON('error', 'stream_to_socket_failed', { stream_id: streamId, error: err?.message });
+        cleanup();
+      }
+    })();
+  }
+
+  socket.on('data', (data: Buffer) => {
+    try {
+      metrics.totalBytesOut += data.byteLength;
+      const chunk = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      if (typeof (stream as any).send === 'function') {
+        (stream as any).send(chunk);
+      }
+      outboundQueue.push(chunk);
+    } catch (err: any) {
+      metrics.recentErrors++;
+      logJSON('error', 'socket_to_stream_failed', { stream_id: streamId, error: err?.message });
+      cleanup();
+    }
+  });
+
+  socket.on('end', () => {
+    outboundQueue.end();
+    try {
+      (stream as any).close?.();
+    } catch {}
+    cleanup();
+  });
+
+  socket.on('error', (err: Error) => {
+    metrics.recentErrors++;
+    if (onSocketError && !closed) {
+      onSocketError(err);
+    }
+    cleanup();
+  });
+
+  socket.on('close', cleanup);
+  stream.addEventListener('close', cleanup);
+}
+
 /**
  * Proxy function: Strips client origin metadata and pipes decrypted payload
- * between libp2p stream and internal origin TCP server.
+ * between libp2p stream and internal origin TCP server (or active validator tunnel).
  */
 export function proxyStreamToOrigin(
   stream: Stream,
-  connection: Connection | undefined,
+  _connection: Connection | undefined,
   handshakeDurationMs: number,
   initialPayload?: Uint8Array | null
 ): void {
@@ -157,142 +302,16 @@ export function proxyStreamToOrigin(
   });
 
   const originSocket = net.createConnection({ host: ORIGIN_HOST, port: ORIGIN_PORT });
-  const outboundQueue = new AsyncPushQueue<Uint8Array>(2048);
-  let streamClosed = false;
-
-  const cleanup = () => {
-    if (streamClosed) return;
-    streamClosed = true;
-    outboundQueue.end();
-    try {
-      if (!originSocket.destroyed) {
-        originSocket.destroy();
-      }
-    } catch {}
-    try {
-      (stream as any).close?.();
-    } catch {}
-  };
-
-  originSocket.on('connect', () => {
-    logJSON('info', 'origin_socket_connected', {
-      stream_id: streamId,
-      origin: `${ORIGIN_HOST}:${ORIGIN_PORT}`
-    });
-
-    // If an initial unwrapped payload exists (Sphinx Onion Exit), route it immediately
-    if (initialPayload && initialPayload.length > 0) {
-      metrics.totalBytesIn += initialPayload.byteLength;
-      originSocket.write(initialPayload, (err) => {
-        if (err) {
-          logJSON('error', 'origin_initial_write_failed', { stream_id: streamId, error: err.message });
-          cleanup();
-        }
-      });
+  pipeStreamAndSocket(stream, originSocket, streamId, initialPayload, (err) => {
+    logJSON('error', 'origin_socket_error', { stream_id: streamId, error: err.message });
+    const errorPayload = Buffer.from(
+      'HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 26\r\nConnection: close\r\n\r\nAeonAegis_OriginUnreachable'
+    );
+    const errChunk = new Uint8Array(errorPayload.buffer, errorPayload.byteOffset, errorPayload.byteLength);
+    if (typeof (stream as any).send === 'function') {
+      (stream as any).send(errChunk);
     }
   });
-
-  if (typeof (stream as any).sink === 'function') {
-    (stream as any).sink(outboundQueue).catch(() => cleanup());
-  }
-
-  // Consume incoming P2P stream chunks if no static initialPayload was provided
-  if (!initialPayload) {
-    (async () => {
-      try {
-        const source = (stream as any).source || stream;
-        for await (const chunk of source) {
-          const rawData =
-            chunk instanceof Uint8Array
-              ? chunk
-              : chunk && typeof chunk.subarray === 'function'
-              ? chunk.subarray()
-              : new Uint8Array(chunk);
-
-          const bytesCount = rawData.byteLength;
-          metrics.totalBytesIn += bytesCount;
-
-          logJSON('info', 'payload_routed_to_origin', {
-            stream_id: streamId,
-            bytes_transferred: bytesCount,
-            active_connections: metrics.activeConnections,
-            handshake_duration_ms: handshakeDurationMs
-          });
-
-          if (!originSocket.destroyed) {
-            originSocket.write(rawData, (err) => {
-              if (err) cleanup();
-            });
-          }
-        }
-      } catch (err: any) {
-        metrics.recentErrors++;
-        logJSON('error', 'origin_write_failed', {
-          stream_id: streamId,
-          error: err?.message
-        });
-        cleanup();
-      }
-    })();
-  }
-
-  originSocket.on('data', (data: Buffer) => {
-    try {
-      const bytesCount = data.byteLength;
-      metrics.totalBytesOut += bytesCount;
-
-      logJSON('info', 'payload_routed_to_client', {
-        stream_id: streamId,
-        bytes_transferred: bytesCount,
-        active_connections: metrics.activeConnections
-      });
-
-      const chunk = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      if (typeof (stream as any).send === 'function') {
-        (stream as any).send(chunk);
-      }
-      outboundQueue.push(chunk);
-    } catch (err: any) {
-      metrics.recentErrors++;
-      logJSON('error', 'stream_send_failed', {
-        stream_id: streamId,
-        error: err?.message
-      });
-      cleanup();
-    }
-  });
-
-  originSocket.on('end', () => {
-    logJSON('info', 'origin_socket_end', { stream_id: streamId });
-    outboundQueue.end();
-    try {
-      (stream as any).close?.();
-    } catch {}
-    cleanup();
-  });
-
-  originSocket.on('error', (err: any) => {
-    metrics.recentErrors++;
-    logJSON('error', 'origin_socket_error', {
-      stream_id: streamId,
-      error: err.message
-    });
-
-    if (!streamClosed) {
-      const errorPayload = Buffer.from(
-        'HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 26\r\nConnection: close\r\n\r\nAeonAegis_OriginUnreachable'
-      );
-      const errChunk = new Uint8Array(errorPayload.buffer, errorPayload.byteOffset, errorPayload.byteLength);
-      if (typeof (stream as any).send === 'function') {
-        (stream as any).send(errChunk);
-      }
-      outboundQueue.push(errChunk);
-    }
-    cleanup();
-  });
-
-  originSocket.on('close', () => { cleanup(); });
-  stream.addEventListener('close', () => { cleanup(); });
 }
 
 /**
@@ -342,16 +361,107 @@ export async function startRelayNode() {
     metrics.activeConnections = Math.max(0, metrics.activeConnections - 1);
     connectionHandshakeStart.delete(conn.id);
 
+    if (activeValidatorSessions.has(conn.id)) {
+      const session = activeValidatorSessions.get(conn.id)!;
+      activeValidatorSessions.delete(conn.id);
+      logJSON('warn', 'validator_tunnel_disconnected', {
+        connection_id: conn.id,
+        peer_id: session.peerId,
+        remaining_tunnels: activeValidatorSessions.size
+      });
+    }
+
     logJSON('info', 'connection_closed', {
       connection_id: conn.id,
       active_connections: metrics.activeConnections
     });
   });
 
+  // Validator Reverse-Tunnel Registration Handler
+  node.handle(AEON_TUNNEL_REGISTER_PROTOCOL, async (arg1: any, arg2?: any) => {
+    const stream: Stream = arg1?.stream || arg1;
+    const connection: Connection | undefined = arg1?.connection || arg2;
+
+    const respondAndClose = async (payload: Record<string, unknown>) => {
+      const encoded = Buffer.from(JSON.stringify(payload) + '\n', 'utf8');
+      const chunk = new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+      try {
+        if (typeof (stream as any).send === 'function') {
+          await (stream as any).send(chunk);
+        } else if (typeof (stream as any).sink === 'function') {
+          await (stream as any).sink((async function* () { yield chunk; })());
+        }
+      } catch {}
+      try {
+        (stream as any).close?.();
+      } catch {}
+    };
+
+    try {
+      if (!connection) {
+        await respondAndClose({ status: 'rejected', reason: 'missing_connection' });
+        return;
+      }
+
+      const peerId = connection.remotePeer.toString();
+      const source = (stream as any).source || stream;
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of source) {
+        chunks.push(chunk instanceof Uint8Array ? chunk : chunk.subarray());
+        break;
+      }
+
+      let regPayload: { token?: string; target?: string } = {};
+      if (chunks.length > 0) {
+        regPayload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      }
+
+      if (VALIDATOR_PEER_ALLOWLIST.size > 0 && !VALIDATOR_PEER_ALLOWLIST.has(peerId)) {
+        logJSON('warn', 'validator_tunnel_rejected_peer', { peer_id: peerId });
+        await respondAndClose({ status: 'rejected', reason: 'peer_not_allowlisted' });
+        return;
+      }
+
+      if (TUNNEL_AUTH_TOKEN && !timingSafeTokenMatch(regPayload.token || '', TUNNEL_AUTH_TOKEN)) {
+        logJSON('warn', 'validator_tunnel_rejected_token', { peer_id: peerId });
+        await respondAndClose({ status: 'rejected', reason: 'invalid_auth_token' });
+        return;
+      }
+
+      activeValidatorSessions.set(connection.id, {
+        connection,
+        peerId,
+        target: regPayload.target || 'local-validator',
+        registeredAt: Date.now()
+      });
+
+      logJSON('info', 'validator_tunnel_registered', {
+        connection_id: connection.id,
+        peer_id: peerId,
+        target: regPayload.target || 'local-validator',
+        active_tunnels: activeValidatorSessions.size
+      });
+
+      await respondAndClose({
+        status: 'registered',
+        peerId,
+        ingressPort: INGRESS_PORT
+      });
+    } catch (err: any) {
+      logJSON('error', 'validator_tunnel_register_error', { error: err?.message });
+      try {
+        (stream as any).reset?.();
+      } catch {}
+    }
+  }, {
+    maxInboundStreams: 128,
+    maxOutboundStreams: 128
+  });
+
   // Standard Direct P2P Relay Handler
-  node.handle(AEON_RELAY_PROTOCOL, (data: any) => {
-    const stream: Stream = data.stream || data;
-    const connection: Connection | undefined = data.connection;
+  node.handle(AEON_RELAY_PROTOCOL, (arg1: any, arg2?: any) => {
+    const stream: Stream = arg1?.stream || arg1;
+    const connection: Connection | undefined = arg1?.connection || arg2;
 
     let remoteIP = '127.0.0.1';
     try {
@@ -389,9 +499,9 @@ export async function startRelayNode() {
   });
 
   // Multi-Hop Sphinx Onion Protocol Handler
-  node.handle(AEON_ONION_PROTOCOL, async (data: any) => {
-    const stream: Stream = data.stream || data;
-    const connection: Connection | undefined = data.connection;
+  node.handle(AEON_ONION_PROTOCOL, async (arg1: any, arg2?: any) => {
+    const stream: Stream = arg1?.stream || arg1;
+    const connection: Connection | undefined = arg1?.connection || arg2;
 
     try {
       const chunks: Uint8Array[] = [];
@@ -452,22 +562,181 @@ export async function startRelayNode() {
 }
 
 /**
- * Starts WireGuard UDP overlay ping responder
+ * Public Ingress TCP/HTTP Proxy Listener.
+ * Accepts external RPC/P2P connections on INGRESS_PORT and multiplexes them
+ * over an active validator Noise+Yamux reverse-tunnel session.
  */
-export function startWireGuardOverlay(port: number, host: string): dgram.Socket {
-  const socket = dgram.createSocket('udp4');
-  socket.on('message', (msg, rinfo) => {
-    socket.send(msg, rinfo.port, rinfo.address, (err) => {
-      if (err) logJSON('warn', 'wireguard_udp_send_error', { error: err.message });
+export function startIngressProxy(): net.Server {
+  const server = net.createServer(async (clientSocket) => {
+    const remoteIP = clientSocket.remoteAddress || '127.0.0.1';
+    const check = security.isAllowed(remoteIP);
+
+    if (!check.allowed) {
+      logJSON('warn', 'ingress_connection_blocked', {
+        remote_ip: remoteIP,
+        reason: check.reason,
+        reputation_score: check.score
+      });
+      clientSocket.destroy();
+      return;
+    }
+
+    const session = getActiveValidatorSession();
+    if (!session) {
+      clientSocket.end(
+        'HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nAeonAegis_NoValidatorTunnel'
+      );
+      return;
+    }
+
+    // Pause socket until the Yamux tunnel stream is established so no initial bytes are dropped
+    clientSocket.pause();
+    const streamId = `ingress-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    try {
+      const tunnelStream = await session.connection.newStream(AEON_TUNNEL_FORWARD_PROTOCOL, {
+        maxOutboundStreams: 4096
+      });
+
+      metrics.totalStreamsProxied++;
+      logJSON('info', 'ingress_stream_tunneled', {
+        stream_id: streamId,
+        validator_peer: session.peerId,
+        active_tunnels: activeValidatorSessions.size
+      });
+
+      pipeStreamAndSocket(tunnelStream, clientSocket, streamId);
+      clientSocket.resume();
+    } catch (err: any) {
+      metrics.recentErrors++;
+      logJSON('error', 'ingress_tunnel_open_failed', {
+        stream_id: streamId,
+        validator_peer: session.peerId,
+        error: err?.message
+      });
+      if (!clientSocket.destroyed) {
+        clientSocket.end(
+          'HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 26\r\nConnection: close\r\n\r\nAeonAegis_TunnelUnreachable'
+        );
+      }
+    }
+  });
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    logJSON('warn', 'ingress_proxy_error', { port: INGRESS_PORT, host: RELAY_LISTEN_HOST, error: err.message });
+  });
+
+  server.listen(INGRESS_PORT, RELAY_LISTEN_HOST, () => {
+    logJSON('info', 'ingress_proxy_started', {
+      port: INGRESS_PORT,
+      bind_host: RELAY_LISTEN_HOST,
+      mode: 'noise_yamux_reverse_tunnel'
     });
   });
-  socket.on('error', (err) => {
-    logJSON('warn', 'wireguard_udp_error', { error: err.message });
-  });
-  socket.bind(port, host, () => {
-    logJSON('info', 'wireguard_overlay_online', { port, host });
-  });
-  return socket;
+
+  return server;
+}
+
+function resolveOpenSSLBinary(): string {
+  try {
+    execSync('openssl version', { stdio: 'ignore' });
+    return 'openssl';
+  } catch {
+    if (process.platform === 'win32') {
+      const winCandidates = [
+        'C:\\Program Files\\Git\\usr\\bin\\openssl.exe',
+        'C:\\Program Files\\Git\\mingw64\\bin\\openssl.exe',
+        'C:\\msys64\\usr\\bin\\openssl.exe'
+      ];
+      for (const candidate of winCandidates) {
+        if (fs.existsSync(candidate)) return `"${candidate}"`;
+      }
+    }
+    throw new Error('OpenSSL binary not found for runtime mTLS certificate generation.');
+  }
+}
+
+/**
+ * Ensures mTLS certificates exist in certsDir (/app/certs in Docker).
+ * 1. If TLS_CA_CERT_B64, TLS_SERVER_CERT_B64, and TLS_SERVER_KEY_B64 are set,
+ *    decodes and writes them to ca.crt, server.crt, and server.key.
+ * 2. Otherwise, if any of the three files is missing, auto-generates fresh
+ *    self-signed CA + server certificates at runtime.
+ */
+export function ensureControlPlaneCerts(certsDir: string): void {
+  fs.mkdirSync(certsDir, { recursive: true });
+
+  const caPath = path.join(certsDir, 'ca.crt');
+  const certPath = path.join(certsDir, 'server.crt');
+  const keyPath = path.join(certsDir, 'server.key');
+
+  const caB64 = process.env.TLS_CA_CERT_B64?.trim();
+  const certB64 = process.env.TLS_SERVER_CERT_B64?.trim();
+  const keyB64 = process.env.TLS_SERVER_KEY_B64?.trim();
+
+  if (caB64 && certB64 && keyB64) {
+    fs.writeFileSync(caPath, Buffer.from(caB64, 'base64'));
+    fs.writeFileSync(certPath, Buffer.from(certB64, 'base64'));
+    fs.writeFileSync(keyPath, Buffer.from(keyB64, 'base64'), { mode: 0o600 });
+    logJSON('info', 'mtls_certs_loaded_from_env', { certs_dir: certsDir });
+    return;
+  }
+
+  if (fs.existsSync(caPath) && fs.existsSync(certPath) && fs.existsSync(keyPath)) {
+    return;
+  }
+
+  const openssl = resolveOpenSSLBinary();
+  const caKeyPath = path.join(certsDir, 'ca.key');
+  const csrPath = path.join(certsDir, 'server.csr');
+  const sanCnfPath = path.join(certsDir, 'server_san.cnf');
+
+  const sanConfig = [
+    '[req]',
+    'distinguished_name = req_distinguished_name',
+    'req_extensions = v3_req',
+    'prompt = no',
+    '[req_distinguished_name]',
+    'C = US',
+    'O = Aeon Aegis Network',
+    'CN = relay.aeon-aegis.internal',
+    '[v3_req]',
+    'keyUsage = critical, digitalSignature, keyEncipherment',
+    'extendedKeyUsage = serverAuth',
+    'subjectAltName = @alt_names',
+    '[alt_names]',
+    'DNS.1 = localhost',
+    'DNS.2 = relay.aeon-aegis.internal',
+    'IP.1 = 127.0.0.1'
+  ].join('\n');
+
+  fs.writeFileSync(sanCnfPath, sanConfig);
+
+  try {
+    execSync(
+      `${openssl} req -x509 -newkey rsa:2048 -nodes -days 3650 ` +
+      `-keyout "${caKeyPath}" -out "${caPath}" ` +
+      `-subj "/C=US/O=Aeon Aegis/OU=Runtime CA/CN=AeonAegisRuntimeCA"`,
+      { stdio: 'ignore' }
+    );
+    execSync(
+      `${openssl} req -newkey rsa:2048 -nodes ` +
+      `-keyout "${keyPath}" -out "${csrPath}" -config "${sanCnfPath}"`,
+      { stdio: 'ignore' }
+    );
+    execSync(
+      `${openssl} x509 -req -days 825 -in "${csrPath}" ` +
+      `-CA "${caPath}" -CAkey "${caKeyPath}" -CAcreateserial ` +
+      `-out "${certPath}" -extfile "${sanCnfPath}" -extensions v3_req`,
+      { stdio: 'ignore' }
+    );
+    fs.chmodSync(keyPath, 0o600);
+    logJSON('info', 'mtls_certs_autogenerated', { certs_dir: certsDir });
+  } finally {
+    for (const tmp of [csrPath, sanCnfPath]) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    }
+  }
 }
 
 /**
@@ -477,8 +746,9 @@ export function startControlPlane(libp2pNode: any) {
   const app = express();
   app.use(express.json());
 
-  // Load PKI Certificates
+  // Ensure and load PKI Certificates (/app/certs in Docker, ./certs locally)
   const certsDir = path.join(process.cwd(), 'certs');
+  ensureControlPlaneCerts(certsDir);
   const ca = fs.readFileSync(path.join(certsDir, 'ca.crt'));
   const cert = fs.readFileSync(path.join(certsDir, 'server.crt'));
   const key = fs.readFileSync(path.join(certsDir, 'server.key'));
@@ -488,6 +758,7 @@ export function startControlPlane(libp2pNode: any) {
       status: 'healthy',
       service: 'aeon-aegis-relay',
       mtls_status: 'enforced',
+      active_validator_tunnels: activeValidatorSessions.size,
       uptime_seconds: Math.floor((Date.now() - metrics.startTime) / 1000),
       timestamp: new Date().toISOString()
     });
@@ -505,6 +776,7 @@ export function startControlPlane(libp2pNode: any) {
     res.json({
       authenticated_client_cn: clientCN,
       active_connections: metrics.activeConnections,
+      active_validator_tunnels: activeValidatorSessions.size,
       total_connections: metrics.totalConnectionsHandled,
       total_streams_proxied: metrics.totalStreamsProxied,
       total_onion_layers_unwrapped: metrics.totalOnionLayersUnwrapped,
@@ -587,6 +859,7 @@ async function main() {
     listen_host: RELAY_LISTEN_HOST,
     p2p_port: RELAY_P2P_PORT,
     control_port: RELAY_CONTROL_PORT,
+    ingress_port: INGRESS_PORT,
     target_origin: `${ORIGIN_HOST}:${ORIGIN_PORT}`
   });
 
@@ -599,16 +872,21 @@ async function main() {
     onion_public_key: NODE_PUBLIC_KEY_RAW.toString('hex'),
     listen_addresses: listenAddrs,
     encryption: 'Noise + Sphinx Onion',
-    protocols: [AEON_RELAY_PROTOCOL, AEON_ONION_PROTOCOL]
+    protocols: [
+      AEON_RELAY_PROTOCOL,
+      AEON_ONION_PROTOCOL,
+      AEON_TUNNEL_REGISTER_PROTOCOL,
+      AEON_TUNNEL_FORWARD_PROTOCOL
+    ]
   });
 
   const controlServer = startControlPlane(node);
-  const wgSocket = startWireGuardOverlay(WG_PORT, RELAY_LISTEN_HOST);
+  const ingressServer = startIngressProxy();
 
   const shutdown = async () => {
     logJSON('info', 'relay_node_shutting_down');
     try {
-      wgSocket.close();
+      ingressServer.close();
       controlServer.close();
       await node.stop();
     } catch (err: any) {
