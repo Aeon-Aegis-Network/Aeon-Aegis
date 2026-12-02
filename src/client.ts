@@ -93,12 +93,20 @@ function parseArgs(argv: string[]): ClientConfig {
   return { relayMultiaddr, targetHost, targetPort, authToken };
 }
 
-async function registerWithRelay(connection: Connection, config: ClientConfig): Promise<void> {
+const HEARTBEAT_INTERVAL_MS = 25_000;
+const HEARTBEAT_TIMEOUT_MS = 8_000;
+
+async function sendTunnelControlFrame(
+  connection: Connection,
+  config: ClientConfig,
+  isHeartbeat: boolean
+): Promise<Record<string, any>> {
   const regStream = await connection.newStream(AEON_TUNNEL_REGISTER_PROTOCOL);
   const payload = Buffer.from(
     JSON.stringify({
       token: config.authToken,
-      target: `${config.targetHost}:${config.targetPort}`
+      target: `${config.targetHost}:${config.targetPort}`,
+      heartbeat: isHeartbeat
     }) + '\n',
     'utf8'
   );
@@ -122,7 +130,11 @@ async function registerWithRelay(connection: Connection, config: ClientConfig): 
     (regStream as any).close?.();
   } catch {}
 
-  const parsed = JSON.parse(responseText.trim() || '{}');
+  return JSON.parse(responseText.trim() || '{}');
+}
+
+async function registerWithRelay(connection: Connection, config: ClientConfig): Promise<void> {
+  const parsed = await sendTunnelControlFrame(connection, config, false);
   if (parsed.status !== 'registered') {
     throw new Error(`Relay rejected tunnel registration: ${parsed.reason || 'unknown'}`);
   }
@@ -132,6 +144,44 @@ async function registerWithRelay(connection: Connection, config: ClientConfig): 
     ingress_port: parsed.ingressPort,
     forwarding_to: `${config.targetHost}:${config.targetPort}`
   });
+}
+
+function startTunnelHeartbeat(
+  connection: Connection,
+  config: ClientConfig,
+  isShuttingDown: () => boolean
+): ReturnType<typeof setInterval> {
+  const timer = setInterval(async () => {
+    if (isShuttingDown() || connection.status !== 'open') {
+      clearInterval(timer);
+      return;
+    }
+
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        const t = setTimeout(() => reject(new Error('Heartbeat timeout')), HEARTBEAT_TIMEOUT_MS);
+        if (typeof t.unref === 'function') t.unref();
+      });
+
+      const res = await Promise.race([
+        sendTunnelControlFrame(connection, config, true),
+        timeout
+      ]);
+
+      if (res.status !== 'registered') {
+        throw new Error(`Unexpected heartbeat status: ${res.reason || res.status}`);
+      }
+    } catch (err: any) {
+      logJSON('warn', 'validator_heartbeat_failed', { error: err?.message });
+      clearInterval(timer);
+      try {
+        await connection.close();
+      } catch {}
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+
+  if (typeof timer.unref === 'function') timer.unref();
+  return timer;
 }
 
 async function main(): Promise<void> {
@@ -185,17 +235,22 @@ async function main(): Promise<void> {
         backoffMs = 1000;
 
         await registerWithRelay(conn, config);
+        const heartbeatTimer = startTunnelHeartbeat(conn, config, () => shuttingDown);
 
         // Wait until this connection closes before reconnecting
-        await new Promise<void>((resolve) => {
-          const onClose = (evt: any) => {
-            if (evt.detail?.id === conn.id) {
-              node.removeEventListener('connection:close', onClose);
-              resolve();
-            }
-          };
-          node.addEventListener('connection:close', onClose);
-        });
+        try {
+          await new Promise<void>((resolve) => {
+            const onClose = (evt: any) => {
+              if (evt.detail?.id === conn.id) {
+                node.removeEventListener('connection:close', onClose);
+                resolve();
+              }
+            };
+            node.addEventListener('connection:close', onClose);
+          });
+        } finally {
+          clearInterval(heartbeatTimer);
+        }
 
         activeConnection = null;
         if (!shuttingDown) {

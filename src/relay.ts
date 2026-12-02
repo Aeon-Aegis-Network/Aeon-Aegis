@@ -423,7 +423,7 @@ export async function startRelayNode() {
         break;
       }
 
-      let regPayload: { token?: string; target?: string } = {};
+      let regPayload: { token?: string; target?: string; heartbeat?: boolean } = {};
       if (chunks.length > 0) {
         regPayload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       }
@@ -447,12 +447,14 @@ export async function startRelayNode() {
         registeredAt: Date.now()
       });
 
-      logJSON('info', 'validator_tunnel_registered', {
-        connection_id: connection.id,
-        peer_id: peerId,
-        target: regPayload.target || 'local-validator',
-        active_tunnels: activeValidatorSessions.size
-      });
+      if (!regPayload.heartbeat) {
+        logJSON('info', 'validator_tunnel_registered', {
+          connection_id: connection.id,
+          peer_id: peerId,
+          target: regPayload.target || 'local-validator',
+          active_tunnels: activeValidatorSessions.size
+        });
+      }
 
       await respondAndClose({
         status: 'registered',
