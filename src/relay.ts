@@ -23,7 +23,8 @@ import { tcp } from '@libp2p/tcp';
 import { noise } from '@chainsafe/libp2p-noise';
 import { yamux } from '@chainsafe/libp2p-yamux';
 import { multiaddr } from '@multiformats/multiaddr';
-import type { Stream, Connection } from '@libp2p/interface';
+import { generateKeyPair, privateKeyFromProtobuf, privateKeyToProtobuf } from '@libp2p/crypto/keys';
+import type { Stream, Connection, PrivateKey } from '@libp2p/interface';
 import { SecurityManager } from './security/rateLimiter.js';
 import { unwrapOnionLayer } from './security/onionRouter.js';
 
@@ -327,10 +328,42 @@ export function proxyStreamToOrigin(
 }
 
 /**
+ * Loads a deterministic Ed25519 private key from RELAY_PRIVATE_KEY_B64 if set,
+ * otherwise generates an ephemeral Ed25519 key with a startup warning.
+ */
+export async function loadRelayPrivateKey(): Promise<PrivateKey> {
+  const b64 = process.env.RELAY_PRIVATE_KEY_B64?.trim();
+  if (b64) {
+    const raw = Buffer.from(b64, 'base64');
+    const key = privateKeyFromProtobuf(new Uint8Array(raw));
+    logJSON('info', 'relay_identity_loaded_from_env', { key_type: key.type });
+    return key;
+  }
+
+  logJSON('warn', 'relay_ephemeral_key_warning', {
+    message: 'RELAY_PRIVATE_KEY_B64 not set; generating ephemeral PeerId. Run with --gen-key to generate a permanent RELAY_PRIVATE_KEY_B64.'
+  });
+  return generateKeyPair('Ed25519');
+}
+
+/**
+ * Generates a Base64-encoded Ed25519 private key and its corresponding PeerId.
+ */
+export async function generatePinnedRelayKey(): Promise<{ peer_id: string; RELAY_PRIVATE_KEY_B64: string }> {
+  const privateKey = await generateKeyPair('Ed25519');
+  const tempNode = await createLibp2p({ privateKey, start: false });
+  const peerId = tempNode.peerId.toString();
+  const keyB64 = Buffer.from(privateKeyToProtobuf(privateKey)).toString('base64');
+  return { peer_id: peerId, RELAY_PRIVATE_KEY_B64: keyB64 };
+}
+
+/**
  * Initializes and starts the libp2p Relay Node with Security Enforcement & Multi-Hop Onion Handling.
  */
 export async function startRelayNode() {
+  const privateKey = await loadRelayPrivateKey();
   const node = await createLibp2p({
+    privateKey,
     addresses: {
       listen: [`/ip4/${RELAY_LISTEN_HOST}/tcp/${RELAY_P2P_PORT}`]
     },
@@ -869,6 +902,12 @@ export function startControlPlane(libp2pNode: any) {
  * Main execution entry point
  */
 async function main() {
+  if (process.argv.includes('--gen-key')) {
+    const generated = await generatePinnedRelayKey();
+    console.log(JSON.stringify(generated, null, 2));
+    process.exit(0);
+  }
+
   logJSON('info', 'relay_node_initializing', {
     listen_host: RELAY_LISTEN_HOST,
     p2p_port: RELAY_P2P_PORT,
