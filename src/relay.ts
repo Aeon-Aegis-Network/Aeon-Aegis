@@ -203,6 +203,17 @@ export function pipeStreamAndSocket(
   const outboundQueue = new AsyncPushQueue<Uint8Array>(2048);
   let closed = false;
 
+  try {
+    socket.setKeepAlive(true, 10_000);
+    socket.setNoDelay(true);
+  } catch {}
+
+  const safeCloseStream = () => {
+    try {
+      Promise.resolve((stream as any).close?.()).catch(() => {});
+    } catch {}
+  };
+
   const cleanup = () => {
     if (closed) return;
     closed = true;
@@ -210,25 +221,28 @@ export function pipeStreamAndSocket(
     try {
       if (!socket.destroyed) socket.destroy();
     } catch {}
-    try {
-      (stream as any).close?.();
-    } catch {}
+    safeCloseStream();
   };
 
   socket.on('connect', () => {
+    if (closed) return;
     if (initialPayload && initialPayload.length > 0) {
       metrics.totalBytesIn += initialPayload.byteLength;
-      socket.write(initialPayload, (err) => {
-        if (err) {
-          logJSON('error', 'origin_initial_write_failed', { stream_id: streamId, error: err.message });
-          cleanup();
-        }
-      });
+      try {
+        socket.write(initialPayload, (err) => {
+          if (err) {
+            logJSON('error', 'origin_initial_write_failed', { stream_id: streamId, error: err.message });
+            cleanup();
+          }
+        });
+      } catch {
+        cleanup();
+      }
     }
   });
 
   if (typeof (stream as any).sink === 'function') {
-    (stream as any).sink(outboundQueue).catch(() => cleanup());
+    Promise.resolve((stream as any).sink(outboundQueue)).catch(() => cleanup());
   }
 
   if (!initialPayload) {
@@ -236,6 +250,7 @@ export function pipeStreamAndSocket(
       try {
         const source = (stream as any).source || stream;
         for await (const chunk of source) {
+          if (closed) break;
           const rawData =
             chunk instanceof Uint8Array
               ? chunk
@@ -244,26 +259,33 @@ export function pipeStreamAndSocket(
               : new Uint8Array(chunk);
 
           metrics.totalBytesIn += rawData.byteLength;
-          if (!socket.destroyed) {
+          if (!socket.destroyed && socket.writable) {
             socket.write(rawData, (err) => {
               if (err) cleanup();
             });
           }
         }
+        // Clean EOF from stream -> half-close socket write side
+        if (!closed && !socket.destroyed && socket.writable) {
+          socket.end();
+        }
       } catch (err: any) {
-        metrics.recentErrors++;
-        logJSON('error', 'stream_to_socket_failed', { stream_id: streamId, error: err?.message });
+        if (!closed) {
+          metrics.recentErrors++;
+          logJSON('error', 'stream_to_socket_failed', { stream_id: streamId, error: err?.message });
+        }
         cleanup();
       }
     })();
   }
 
   socket.on('data', (data: Buffer) => {
+    if (closed) return;
     try {
       metrics.totalBytesOut += data.byteLength;
       const chunk = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
       if (typeof (stream as any).send === 'function') {
-        (stream as any).send(chunk);
+        Promise.resolve((stream as any).send(chunk)).catch(() => cleanup());
       }
       outboundQueue.push(chunk);
     } catch (err: any) {
@@ -275,22 +297,26 @@ export function pipeStreamAndSocket(
 
   socket.on('end', () => {
     outboundQueue.end();
-    try {
-      (stream as any).close?.();
-    } catch {}
+    safeCloseStream();
     cleanup();
   });
 
   socket.on('error', (err: Error) => {
-    metrics.recentErrors++;
-    if (onSocketError && !closed) {
-      onSocketError(err);
+    if (!closed) {
+      metrics.recentErrors++;
+      if (onSocketError) {
+        onSocketError(err);
+      }
     }
     cleanup();
   });
 
   socket.on('close', cleanup);
-  stream.addEventListener('close', cleanup);
+  try {
+    stream.addEventListener('close', cleanup);
+  } catch {
+    cleanup();
+  }
 }
 
 /**
@@ -367,14 +393,32 @@ export async function startRelayNode() {
     addresses: {
       listen: [`/ip4/${RELAY_LISTEN_HOST}/tcp/${RELAY_P2P_PORT}`]
     },
-    transports: [tcp()],
+    transports: [
+      tcp({
+        dialOpts: {
+          noDelay: true,
+          keepAlive: true,
+          keepAliveInitialDelay: 10_000
+        },
+        listenOpts: {
+          noDelay: true,
+          keepAlive: true,
+          keepAliveInitialDelay: 10_000
+        }
+      })
+    ],
     connectionEncrypters: [noise()],
     streamMuxers: [
       yamux({
         maxInboundStreams: 4096,
         maxOutboundStreams: 4096
       })
-    ]
+    ],
+    connectionManager: {
+      dialTimeout: 20_000,
+      addressDialTimeout: 15_000,
+      inboundUpgradeTimeout: 20_000
+    }
   });
 
   const connectionHandshakeStart = new Map<string, number>();
@@ -615,6 +659,13 @@ export async function startRelayNode() {
  */
 export function startIngressProxy(): net.Server {
   const server = net.createServer(async (clientSocket) => {
+    // Prevent uncaught socket errors if the external client disconnects mid-handshake
+    clientSocket.on('error', () => {});
+    try {
+      clientSocket.setKeepAlive(true, 10_000);
+      clientSocket.setNoDelay(true);
+    } catch {}
+
     const remoteIP = clientSocket.remoteAddress || '127.0.0.1';
     const check = security.isAllowed(remoteIP);
 

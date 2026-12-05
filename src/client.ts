@@ -93,7 +93,7 @@ function parseArgs(argv: string[]): ClientConfig {
   return { relayMultiaddr, targetHost, targetPort, authToken };
 }
 
-const HEARTBEAT_INTERVAL_MS = 25_000;
+const HEARTBEAT_INTERVAL_MS = 10_000;
 const HEARTBEAT_TIMEOUT_MS = 8_000;
 
 async function sendTunnelControlFrame(
@@ -190,14 +190,32 @@ async function main(): Promise<void> {
   let activeConnection: Connection | null = null;
 
   const node = await createLibp2p({
-    transports: [tcp()],
+    transports: [
+      tcp({
+        dialOpts: {
+          noDelay: true,
+          keepAlive: true,
+          keepAliveInitialDelay: 10_000
+        },
+        listenOpts: {
+          noDelay: true,
+          keepAlive: true,
+          keepAliveInitialDelay: 10_000
+        }
+      })
+    ],
     connectionEncrypters: [noise()],
     streamMuxers: [
       yamux({
         maxInboundStreams: 4096,
         maxOutboundStreams: 4096
       })
-    ]
+    ],
+    connectionManager: {
+      dialTimeout: 20_000,
+      addressDialTimeout: 15_000,
+      inboundUpgradeTimeout: 20_000
+    }
   });
 
   // Handle inbound forwarded RPC/P2P streams multiplexed from the Akash relay
