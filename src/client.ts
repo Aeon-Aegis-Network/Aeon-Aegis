@@ -141,6 +141,7 @@ async function registerWithRelay(connection: Connection, config: ClientConfig): 
 
   logJSON('info', 'validator_tunnel_active', {
     relay_peer: connection.remotePeer.toString(),
+    validator_slug: parsed.slug || 'default',
     ingress_port: parsed.ingressPort,
     forwarding_to: `${config.targetHost}:${config.targetPort}`
   });

@@ -10,6 +10,7 @@
     "start:origin": "tsx src/mock-origin.ts",
     "build": "tsc",
     "benchmark": "tsx tests/benchmark.ts",
+    "test:multi-tenant": "tsx tests/multiTenant.ts",
     "generate-certs": "tsx scripts/generateCerts.ts"
   },
   "keywords": [

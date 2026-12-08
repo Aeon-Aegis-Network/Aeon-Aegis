@@ -42,12 +42,29 @@ export const INGRESS_PORT = parseInt(process.env.INGRESS_PORT || '8081', 10);
 export const ORIGIN_HOST = process.env.ORIGIN_HOST || '127.0.0.1';
 export const ORIGIN_PORT = parseInt(process.env.ORIGIN_PORT || '8080', 10);
 export const TUNNEL_AUTH_TOKEN = process.env.TUNNEL_AUTH_TOKEN || '';
+export const VALIDATOR_TOKENS_MAP = parseValidatorTokens(process.env.VALIDATOR_TOKENS || '');
 export const VALIDATOR_PEER_ALLOWLIST = new Set(
   (process.env.VALIDATOR_PEER_ALLOWLIST || '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
 );
+
+export function parseValidatorTokens(raw: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const entry of raw.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx <= 0 || colonIdx === trimmed.length - 1) continue;
+    const slug = trimmed.slice(0, colonIdx).trim();
+    const token = trimmed.slice(colonIdx + 1).trim();
+    if (slug && token) {
+      map.set(slug, token);
+    }
+  }
+  return map;
+}
 
 // Protocol Definitions
 export const AEON_RELAY_PROTOCOL = '/aeon-aegis/relay/1.0.0';
@@ -158,6 +175,7 @@ class AsyncPushQueue<T> implements AsyncIterable<T> {
 }
 
 export interface ValidatorSession {
+  slug: string;
   connection: Connection;
   peerId: string;
   target: string;
@@ -165,22 +183,30 @@ export interface ValidatorSession {
 }
 
 export const activeValidatorSessions = new Map<string, ValidatorSession>();
-let validatorRoundRobinIdx = 0;
 
 /**
- * Selects an active, open validator reverse-tunnel session (round-robin).
+ * Selects an active, open validator reverse-tunnel session by slug,
+ * or falls back to 'default' / the sole active session in single-validator mode.
  */
-export function getActiveValidatorSession(): ValidatorSession | null {
-  for (const [id, session] of activeValidatorSessions.entries()) {
+export function getActiveValidatorSession(slug?: string): ValidatorSession | null {
+  for (const [key, session] of activeValidatorSessions.entries()) {
     if (session.connection.status !== 'open') {
-      activeValidatorSessions.delete(id);
+      activeValidatorSessions.delete(key);
     }
   }
-  const sessions = Array.from(activeValidatorSessions.values());
-  if (sessions.length === 0) return null;
-  const selected = sessions[validatorRoundRobinIdx % sessions.length];
-  validatorRoundRobinIdx = (validatorRoundRobinIdx + 1) % sessions.length;
-  return selected;
+
+  if (slug) {
+    return activeValidatorSessions.get(slug) || null;
+  }
+
+  const defaultSession = activeValidatorSessions.get('default');
+  if (defaultSession) return defaultSession;
+
+  if (activeValidatorSessions.size === 1) {
+    return activeValidatorSessions.values().next().value || null;
+  }
+
+  return null;
 }
 
 function timingSafeTokenMatch(provided: string, expected: string): boolean {
@@ -188,6 +214,33 @@ function timingSafeTokenMatch(provided: string, expected: string): boolean {
   const b = Buffer.from(expected, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function authenticateValidatorToken(
+  token: string,
+  requestedSlug?: string
+): { ok: true; slug: string } | { ok: false; reason: string } {
+  if (VALIDATOR_TOKENS_MAP.size > 0) {
+    let matchedSlug: string | null = null;
+    for (const [slug, expectedToken] of VALIDATOR_TOKENS_MAP.entries()) {
+      if (timingSafeTokenMatch(token, expectedToken)) {
+        matchedSlug = slug;
+      }
+    }
+    if (!matchedSlug) {
+      return { ok: false, reason: 'invalid_auth_token' };
+    }
+    if (requestedSlug && requestedSlug !== matchedSlug) {
+      return { ok: false, reason: 'slug_token_mismatch' };
+    }
+    return { ok: true, slug: matchedSlug };
+  }
+
+  if (TUNNEL_AUTH_TOKEN && !timingSafeTokenMatch(token, TUNNEL_AUTH_TOKEN)) {
+    return { ok: false, reason: 'invalid_auth_token' };
+  }
+
+  return { ok: true, slug: requestedSlug?.trim() || 'default' };
 }
 
 /**
@@ -198,7 +251,8 @@ export function pipeStreamAndSocket(
   socket: net.Socket,
   streamId: string,
   initialPayload?: Uint8Array | null,
-  onSocketError?: (err: Error) => void
+  onSocketError?: (err: Error) => void,
+  initialOutboundToStream?: Uint8Array | null
 ): void {
   const outboundQueue = new AsyncPushQueue<Uint8Array>(2048);
   let closed = false;
@@ -223,6 +277,13 @@ export function pipeStreamAndSocket(
     } catch {}
     safeCloseStream();
   };
+
+  if (initialOutboundToStream && initialOutboundToStream.length > 0) {
+    if (typeof (stream as any).send === 'function') {
+      Promise.resolve((stream as any).send(initialOutboundToStream)).catch(() => cleanup());
+    }
+    outboundQueue.push(initialOutboundToStream);
+  }
 
   socket.on('connect', () => {
     if (closed) return;
@@ -450,14 +511,16 @@ export async function startRelayNode() {
     metrics.activeConnections = Math.max(0, metrics.activeConnections - 1);
     connectionHandshakeStart.delete(conn.id);
 
-    if (activeValidatorSessions.has(conn.id)) {
-      const session = activeValidatorSessions.get(conn.id)!;
-      activeValidatorSessions.delete(conn.id);
-      logJSON('warn', 'validator_tunnel_disconnected', {
-        connection_id: conn.id,
-        peer_id: session.peerId,
-        remaining_tunnels: activeValidatorSessions.size
-      });
+    for (const [slug, session] of activeValidatorSessions.entries()) {
+      if (session.connection.id === conn.id) {
+        activeValidatorSessions.delete(slug);
+        logJSON('warn', 'validator_tunnel_disconnected', {
+          connection_id: conn.id,
+          validator_slug: slug,
+          peer_id: session.peerId,
+          remaining_tunnels: activeValidatorSessions.size
+        });
+      }
     }
 
     logJSON('info', 'connection_closed', {
@@ -482,7 +545,7 @@ export async function startRelayNode() {
         }
       } catch {}
       try {
-        (stream as any).close?.();
+        Promise.resolve((stream as any).close?.()).catch(() => {});
       } catch {}
     };
 
@@ -500,7 +563,7 @@ export async function startRelayNode() {
         break;
       }
 
-      let regPayload: { token?: string; target?: string; heartbeat?: boolean } = {};
+      let regPayload: { token?: string; target?: string; heartbeat?: boolean; slug?: string } = {};
       if (chunks.length > 0) {
         regPayload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       }
@@ -511,13 +574,16 @@ export async function startRelayNode() {
         return;
       }
 
-      if (TUNNEL_AUTH_TOKEN && !timingSafeTokenMatch(regPayload.token || '', TUNNEL_AUTH_TOKEN)) {
-        logJSON('warn', 'validator_tunnel_rejected_token', { peer_id: peerId });
-        await respondAndClose({ status: 'rejected', reason: 'invalid_auth_token' });
+      const auth = authenticateValidatorToken(regPayload.token || '', regPayload.slug);
+      if (!auth.ok) {
+        logJSON('warn', 'validator_tunnel_rejected_token', { peer_id: peerId, reason: auth.reason });
+        await respondAndClose({ status: 'rejected', reason: auth.reason });
         return;
       }
 
-      activeValidatorSessions.set(connection.id, {
+      const assignedSlug = auth.slug;
+      activeValidatorSessions.set(assignedSlug, {
+        slug: assignedSlug,
         connection,
         peerId,
         target: regPayload.target || 'local-validator',
@@ -527,6 +593,7 @@ export async function startRelayNode() {
       if (!regPayload.heartbeat) {
         logJSON('info', 'validator_tunnel_registered', {
           connection_id: connection.id,
+          validator_slug: assignedSlug,
           peer_id: peerId,
           target: regPayload.target || 'local-validator',
           active_tunnels: activeValidatorSessions.size
@@ -535,13 +602,14 @@ export async function startRelayNode() {
 
       await respondAndClose({
         status: 'registered',
+        slug: assignedSlug,
         peerId,
         ingressPort: INGRESS_PORT
       });
     } catch (err: any) {
       logJSON('error', 'validator_tunnel_register_error', { error: err?.message });
       try {
-        (stream as any).reset?.();
+        Promise.resolve((stream as any).reset?.()).catch(() => {});
       } catch {}
     }
   }, {
@@ -652,13 +720,84 @@ export async function startRelayNode() {
   return node;
 }
 
+interface ParsedIngressPacket {
+  isHttp: boolean;
+  slug?: string;
+  payload: Buffer;
+}
+
+/**
+ * Inspects the initial HTTP request line and headers for /v/<slug> path prefix
+ * or X-Aeon-Validator header, stripping /v/<slug> when present.
+ */
+export function parseIngressRouting(rawBuffer: Buffer): ParsedIngressPacket {
+  const headerEnd = rawBuffer.indexOf('\r\n\r\n');
+  const firstLineEnd = rawBuffer.indexOf('\r\n');
+  if (firstLineEnd === -1) {
+    return { isHttp: false, payload: rawBuffer };
+  }
+
+  const firstLine = rawBuffer.subarray(0, firstLineEnd).toString('latin1');
+  const reqMatch = firstLine.match(/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(\S+)\s+(HTTP\/\d\.\d)$/);
+  if (!reqMatch) {
+    return { isHttp: false, payload: rawBuffer };
+  }
+
+  const [, method, rawPath, httpVersion] = reqMatch;
+  let rewrittenFirstLine = firstLine;
+  let slug: string | undefined;
+
+  const pathMatch = rawPath.match(/^\/v\/([^/?#]+)((?:[/?#].*)?)$/);
+  if (pathMatch) {
+    slug = pathMatch[1];
+    const rest = pathMatch[2] || '';
+    const rewrittenPath = !rest ? '/' : rest.startsWith('/') ? rest : `/${rest}`;
+    rewrittenFirstLine = `${method} ${rewrittenPath} ${httpVersion}`;
+  }
+
+  const headersBuf = headerEnd !== -1
+    ? rawBuffer.subarray(firstLineEnd + 2, headerEnd)
+    : rawBuffer.subarray(firstLineEnd + 2);
+  let headersStr = headersBuf.toString('latin1');
+
+  if (!slug) {
+    const headerMatch = headersStr.match(/^x-aeon-validator:\s*([^\r\n]+)/im);
+    if (headerMatch && headerMatch[1]) {
+      slug = headerMatch[1].trim();
+    }
+  }
+
+  // Force Connection: close on non-Upgrade HTTP requests so keep-alive pools
+  // cannot leak subsequent requests across different validator tenants.
+  const isUpgrade = /^upgrade:\s*/im.test(headersStr);
+  if (!isUpgrade && headerEnd !== -1) {
+    if (/^connection:\s*[^\r\n]+/im.test(headersStr)) {
+      headersStr = headersStr.replace(/^connection:\s*[^\r\n]+/im, 'Connection: close');
+    } else {
+      headersStr = headersStr.length > 0 ? `${headersStr}\r\nConnection: close` : 'Connection: close';
+    }
+    const rebuilt = Buffer.concat([
+      Buffer.from(`${rewrittenFirstLine}\r\n${headersStr}\r\n\r\n`, 'latin1'),
+      rawBuffer.subarray(headerEnd + 4)
+    ]);
+    return { isHttp: true, slug, payload: rebuilt };
+  }
+
+  if (rewrittenFirstLine !== firstLine) {
+    const payload = Buffer.concat([Buffer.from(rewrittenFirstLine, 'latin1'), rawBuffer.subarray(firstLineEnd)]);
+    return { isHttp: true, slug, payload };
+  }
+
+  return { isHttp: true, slug, payload: rawBuffer };
+}
+
 /**
  * Public Ingress TCP/HTTP Proxy Listener.
  * Accepts external RPC/P2P connections on INGRESS_PORT and multiplexes them
  * over an active validator Noise+Yamux reverse-tunnel session.
  */
 export function startIngressProxy(): net.Server {
-  const server = net.createServer(async (clientSocket) => {
+  const server = net.createServer((clientSocket) => {
     // Prevent uncaught socket errors if the external client disconnects mid-handshake
     clientSocket.on('error', () => {});
     try {
@@ -679,45 +818,122 @@ export function startIngressProxy(): net.Server {
       return;
     }
 
-    const session = getActiveValidatorSession();
-    if (!session) {
+    // Prune closed sessions before checking availability
+    getActiveValidatorSession();
+    if (activeValidatorSessions.size === 0) {
       clientSocket.end(
         'HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nAeonAegis_NoValidatorTunnel'
       );
       return;
     }
 
-    // Pause socket until the Yamux tunnel stream is established so no initial bytes are dropped
-    clientSocket.pause();
-    const streamId = `ingress-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const bufferedChunks: Buffer[] = [];
+    let bufferedBytes = 0;
+    let routed = false;
+    const MAX_INSPECT_BYTES = 16 * 1024;
 
-    try {
-      const tunnelStream = await session.connection.newStream(AEON_TUNNEL_FORWARD_PROTOCOL, {
-        maxOutboundStreams: 4096
-      });
-
-      metrics.totalStreamsProxied++;
-      logJSON('info', 'ingress_stream_tunneled', {
-        stream_id: streamId,
-        validator_peer: session.peerId,
-        active_tunnels: activeValidatorSessions.size
-      });
-
-      pipeStreamAndSocket(tunnelStream, clientSocket, streamId);
-      clientSocket.resume();
-    } catch (err: any) {
-      metrics.recentErrors++;
-      logJSON('error', 'ingress_tunnel_open_failed', {
-        stream_id: streamId,
-        validator_peer: session.peerId,
-        error: err?.message
-      });
-      if (!clientSocket.destroyed) {
-        clientSocket.end(
-          'HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 26\r\nConnection: close\r\n\r\nAeonAegis_TunnelUnreachable'
-        );
+    const inspectTimer = setTimeout(() => {
+      if (!routed) {
+        cleanupListeners();
+        if (!clientSocket.destroyed) {
+          clientSocket.end(
+            'HTTP/1.1 408 Request Timeout\r\nContent-Type: text/plain\r\nContent-Length: 24\r\nConnection: close\r\n\r\nAeonAegis_IngressTimeout'
+          );
+        }
       }
-    }
+    }, 5000);
+    if (typeof inspectTimer.unref === 'function') inspectTimer.unref();
+
+    const onInitialData = async (chunk: Buffer) => {
+      if (routed) return;
+      bufferedChunks.push(chunk);
+      bufferedBytes += chunk.byteLength;
+
+      const combined = Buffer.concat(bufferedChunks);
+      const hasHeaderEnd = combined.includes('\r\n\r\n');
+      const firstLineEnd = combined.indexOf('\r\n');
+      const looksHttp = firstLineEnd === -1
+        ? /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b/.test(combined.toString('latin1'))
+        : /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+\S+\s+HTTP\/\d\.\d/.test(combined.subarray(0, firstLineEnd).toString('latin1'));
+
+      // Wait for full HTTP headers if it looks like HTTP and is under 16KB
+      if (looksHttp && !hasHeaderEnd && bufferedBytes < MAX_INSPECT_BYTES) {
+        return;
+      }
+
+      routed = true;
+      clearTimeout(inspectTimer);
+      cleanupListeners();
+      clientSocket.pause();
+
+      const parsed = parseIngressRouting(combined);
+      const session = getActiveValidatorSession(parsed.slug);
+
+      if (!session) {
+        if (parsed.slug) {
+          clientSocket.end(
+            'HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 26\r\nConnection: close\r\n\r\nAeonAegis_UnknownValidator'
+          );
+        } else {
+          clientSocket.end(
+            'HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nAeonAegis_NoValidatorTunnel'
+          );
+        }
+        return;
+      }
+
+      const streamId = `ingress-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      try {
+        const tunnelStream = await session.connection.newStream(AEON_TUNNEL_FORWARD_PROTOCOL, {
+          maxOutboundStreams: 4096
+        });
+
+        metrics.totalStreamsProxied++;
+        logJSON('info', 'ingress_stream_tunneled', {
+          stream_id: streamId,
+          validator_slug: session.slug,
+          validator_peer: session.peerId,
+          active_tunnels: activeValidatorSessions.size
+        });
+
+        const initialOutbound = new Uint8Array(
+          parsed.payload.buffer,
+          parsed.payload.byteOffset,
+          parsed.payload.byteLength
+        );
+        pipeStreamAndSocket(tunnelStream, clientSocket, streamId, null, undefined, initialOutbound);
+        clientSocket.resume();
+      } catch (err: any) {
+        metrics.recentErrors++;
+        logJSON('error', 'ingress_tunnel_open_failed', {
+          stream_id: streamId,
+          validator_slug: session.slug,
+          validator_peer: session.peerId,
+          error: err?.message
+        });
+        if (!clientSocket.destroyed) {
+          clientSocket.end(
+            'HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 27\r\nConnection: close\r\n\r\nAeonAegis_TunnelUnreachable'
+          );
+        }
+      }
+    };
+
+    const onEarlyClose = () => {
+      clearTimeout(inspectTimer);
+      cleanupListeners();
+    };
+
+    const cleanupListeners = () => {
+      clientSocket.removeListener('data', onInitialData);
+      clientSocket.removeListener('close', onEarlyClose);
+      clientSocket.removeListener('end', onEarlyClose);
+    };
+
+    clientSocket.on('data', onInitialData);
+    clientSocket.on('close', onEarlyClose);
+    clientSocket.on('end', onEarlyClose);
   });
 
   server.on('error', (err: NodeJS.ErrnoException) => {
